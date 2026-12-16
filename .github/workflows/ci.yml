@@ -1,0 +1,13 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs:
+  go:
+    uses: danilgugu/the-bank-ci/.github/workflows/go.yml@v1
+    secrets: inherit
+  image:
+    needs: go
+    if: github.ref == 'refs/heads/main'
+    uses: danilgugu/the-bank-ci/.github/workflows/image.yml@v1
+    permissions: { contents: read, packages: write, security-events: write }

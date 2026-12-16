@@ -1,0 +1,17 @@
+# Go
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+# Env
+.env
+.env.*
+!.env.example
