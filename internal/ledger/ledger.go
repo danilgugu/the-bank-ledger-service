@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -22,7 +22,8 @@ var (
 	ErrCurrencyMismatch       = errors.New("ledger: postings do not balance per currency")
 	ErrInsufficientFunds      = errors.New("ledger: overdraft limit exceeded")
 	ErrIdempotencyConflict    = errors.New("ledger: idempotency key reused with a different request")
-	ErrMissingIdempotencyKey  = errors.New("ledger: idempotency key is required")
+	ErrMissingTransferID      = errors.New("ledger: transfer id is required")
+	ErrMissingUserID          = errors.New("ledger: user id is required")
 	ErrAccountNotFound        = errors.New("ledger: account not found")
 	ErrNotUserAccount         = errors.New("ledger: transfers are only between user accounts")
 	ErrMintDebit              = errors.New("ledger: only issuances may debit a mint account")
@@ -37,20 +38,20 @@ const (
 )
 
 type Account struct {
-	ID             string
-	OwnerUserID    string
+	ID             uuid.UUID
+	OwnerUserID    uuid.UUID
 	Currency       string
 	Balance        int64
 	OverdraftLimit *int64
 }
 
 type Posting struct {
-	AccountID string
+	AccountID uuid.UUID
 	Amount    int64
 }
 
 type Entry struct {
-	ID        string
+	ID        uuid.UUID
 	Kind      Kind
 	CreatedAt time.Time
 	Postings  []Posting
@@ -58,7 +59,7 @@ type Entry struct {
 
 type ActivityItem struct {
 	PostingID int64
-	EntryID   string
+	EntryID   uuid.UUID
 	Kind      Kind
 	Amount    int64
 	Currency  string
@@ -69,17 +70,20 @@ type Ledger struct{ database *pgxpool.Pool }
 
 func New(database *pgxpool.Pool) *Ledger { return &Ledger{database: database} }
 
-func (ledger *Ledger) Onboard(ctx context.Context, userID string) (Account, error) {
-	var accountID string
+func (ledger *Ledger) Onboard(ctx context.Context, userID uuid.UUID) (Account, error) {
+	if userID == uuid.Nil() {
+		return Account{}, ErrMissingUserID
+	}
+	var accountID uuid.UUID
 	err := pgx.BeginFunc(ctx, ledger.database, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, openUserAccountQuery, userID, welcomeCurrency, DefaultOverdraftLimit); err != nil {
 			return err
 		}
-		var mintID string
+		var mintID uuid.UUID
 		if err := tx.QueryRow(ctx, selectUserAndMintAccountIDsQuery, userID, welcomeCurrency).Scan(&accountID, &mintID); err != nil {
 			return err
 		}
-		_, err := post(ctx, tx, "issuance:welcome:"+userID, KindIssuance, []Posting{
+		_, err := post(ctx, tx, "issuance:welcome:"+userID.String(), KindIssuance, []Posting{
 			{AccountID: mintID, Amount: -WelcomeBonus},
 			{AccountID: accountID, Amount: WelcomeBonus},
 		})
@@ -91,14 +95,14 @@ func (ledger *Ledger) Onboard(ctx context.Context, userID string) (Account, erro
 	return ledger.Account(ctx, accountID)
 }
 
-func (ledger *Ledger) Transfer(ctx context.Context, key, fromAccountID, toAccountID string, amount int64) (Entry, error) {
-	if err := validateTransfer(key, fromAccountID, toAccountID, amount); err != nil {
+func (ledger *Ledger) Transfer(ctx context.Context, transferID, fromAccountID, toAccountID uuid.UUID, amount int64) (Entry, error) {
+	if err := validateTransfer(transferID, fromAccountID, toAccountID, amount); err != nil {
 		return Entry{}, err
 	}
 	var entry Entry
 	err := pgx.BeginFunc(ctx, ledger.database, func(tx pgx.Tx) error {
 		var err error
-		entry, err = post(ctx, tx, key, KindTransfer, []Posting{
+		entry, err = post(ctx, tx, transferID.String(), KindTransfer, []Posting{
 			{AccountID: fromAccountID, Amount: -amount},
 			{AccountID: toAccountID, Amount: amount},
 		})
@@ -107,12 +111,9 @@ func (ledger *Ledger) Transfer(ctx context.Context, key, fromAccountID, toAccoun
 	return entry, err
 }
 
-func (ledger *Ledger) Account(ctx context.Context, id string) (Account, error) {
-	if !isUUID(id) {
-		return Account{}, ErrAccountNotFound
-	}
+func (ledger *Ledger) Account(ctx context.Context, id uuid.UUID) (Account, error) {
 	var account Account
-	var ownerUserID *string
+	var ownerUserID *uuid.UUID
 	err := ledger.database.QueryRow(ctx, selectAccountQuery, id).
 		Scan(&account.ID, &ownerUserID, &account.Currency, &account.Balance, &account.OverdraftLimit)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -124,10 +125,7 @@ func (ledger *Ledger) Account(ctx context.Context, id string) (Account, error) {
 	return account, err
 }
 
-func (ledger *Ledger) Activity(ctx context.Context, accountID string, beforePostingID int64, limit int) ([]ActivityItem, error) {
-	if !isUUID(accountID) {
-		return nil, ErrAccountNotFound
-	}
+func (ledger *Ledger) Activity(ctx context.Context, accountID uuid.UUID, beforePostingID int64, limit int) ([]ActivityItem, error) {
 	rows, err := ledger.database.Query(ctx, selectActivityQuery, accountID, beforePostingID, limit)
 	if err != nil {
 		return nil, err
@@ -139,21 +137,14 @@ func (ledger *Ledger) Activity(ctx context.Context, accountID string, beforePost
 	})
 }
 
-func validateTransfer(key, fromAccountID, toAccountID string, amount int64) error {
+func validateTransfer(transferID, fromAccountID, toAccountID uuid.UUID, amount int64) error {
 	switch {
-	case key == "":
-		return ErrMissingIdempotencyKey
+	case transferID == uuid.Nil():
+		return ErrMissingTransferID
 	case amount <= 0:
 		return ErrInvalidAmount
 	case fromAccountID == toAccountID:
 		return ErrSameAccount
-	case !isUUID(fromAccountID) || !isUUID(toAccountID):
-		return ErrAccountNotFound
 	}
 	return nil
-}
-
-func isUUID(value string) bool {
-	var uuid pgtype.UUID
-	return uuid.Scan(value) == nil
 }

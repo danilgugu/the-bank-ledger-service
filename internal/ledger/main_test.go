@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"testing"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
@@ -56,18 +57,14 @@ func migrate(ctx context.Context) {
 
 func newUser(t *testing.T, ledger *Ledger) Account {
 	t.Helper()
-	var userID string
-	if err := database.QueryRow(context.Background(), "SELECT gen_random_uuid()").Scan(&userID); err != nil {
-		t.Fatal(err)
-	}
-	account, err := ledger.Onboard(context.Background(), userID)
+	account, err := ledger.Onboard(context.Background(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return account
 }
 
-func balance(t *testing.T, ledger *Ledger, accountID string) int64 {
+func balance(t *testing.T, ledger *Ledger, accountID uuid.UUID) int64 {
 	t.Helper()
 	account, err := ledger.Account(context.Background(), accountID)
 	if err != nil {
