@@ -1,5 +1,3 @@
-// Command ledger runs the ledger service: accounts, the multi-currency
-// double-entry journal and holds (see ADR-0004).
 package main
 
 import (
