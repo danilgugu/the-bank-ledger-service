@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	WelcomeBonus          int64 = 100_000
-	DefaultOverdraftLimit int64 = 50_000
+	WelcomeBonus          int64 = 1000_00
+	DefaultOverdraftLimit int64 = 500_00
 	welcomeCurrency             = "USD"
 )
 
