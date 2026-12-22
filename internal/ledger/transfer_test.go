@@ -3,7 +3,9 @@ package ledger
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
+	"uuid"
 )
 
 func TestOnboardIsExactlyOnce(t *testing.T) {
@@ -22,12 +24,18 @@ func TestOnboardIsExactlyOnce(t *testing.T) {
 	assertInvariants(t)
 }
 
+func TestOnboardRequiresUserID(t *testing.T) {
+	if _, err := New(database).Onboard(context.Background(), uuid.Nil()); !errors.Is(err, ErrMissingUserID) {
+		t.Fatalf("err = %v, want %v", err, ErrMissingUserID)
+	}
+}
+
 func TestTransfer(t *testing.T) {
 	ctx := context.Background()
 	ledger := New(database)
 	alice, bob := newUser(t, ledger), newUser(t, ledger)
 
-	entry, err := ledger.Transfer(ctx, "first-"+alice.ID, alice.ID, bob.ID, 25_00)
+	entry, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, 25_00)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,29 +74,24 @@ func TestTransferRules(t *testing.T) {
 		VALUES ('user', gen_random_uuid(), 'EUR', 0) RETURNING id`)
 
 	testCases := []struct {
-		name     string
-		key      string
-		from, to string
-		amount   int64
-		want     error
+		name       string
+		transferID uuid.UUID
+		from, to   uuid.UUID
+		amount     int64
+		want       error
 	}{
-		{"missing key", "", alice.ID, bob.ID, 1, ErrMissingIdempotencyKey},
-		{"zero amount", "zero", alice.ID, bob.ID, 0, ErrInvalidAmount},
-		{"negative amount", "negative", alice.ID, bob.ID, -1, ErrInvalidAmount},
-		{"to self", "self", alice.ID, alice.ID, 1, ErrSameAccount},
-		{"different currency", "currency", alice.ID, euroAccountID, 1, ErrCurrencyMismatch},
-		{"from mint", "mint", mintID, bob.ID, 1, ErrNotUserAccount},
-		{"unknown account", "unknown", alice.ID, "00000000-0000-0000-0000-000000000000", 1, ErrAccountNotFound},
-		{"malformed account id", "malformed", alice.ID, "not-a-uuid", 1, ErrAccountNotFound},
-		{"beyond overdraft limit", "limit", alice.ID, bob.ID, WelcomeBonus + DefaultOverdraftLimit + 1, ErrInsufficientFunds},
+		{"missing transfer id", uuid.Nil(), alice.ID, bob.ID, 1, ErrMissingTransferID},
+		{"zero amount", uuid.New(), alice.ID, bob.ID, 0, ErrInvalidAmount},
+		{"negative amount", uuid.New(), alice.ID, bob.ID, -1, ErrInvalidAmount},
+		{"to self", uuid.New(), alice.ID, alice.ID, 1, ErrSameAccount},
+		{"different currency", uuid.New(), alice.ID, euroAccountID, 1, ErrCurrencyMismatch},
+		{"from mint", uuid.New(), mintID, bob.ID, 1, ErrNotUserAccount},
+		{"unknown account", uuid.New(), alice.ID, uuid.New(), 1, ErrAccountNotFound},
+		{"beyond overdraft limit", uuid.New(), alice.ID, bob.ID, WelcomeBonus + DefaultOverdraftLimit + 1, ErrInsufficientFunds},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			key := testCase.key
-			if key != "" {
-				key += "-" + alice.ID
-			}
-			_, err := ledger.Transfer(ctx, key, testCase.from, testCase.to, testCase.amount)
+			_, err := ledger.Transfer(ctx, testCase.transferID, testCase.from, testCase.to, testCase.amount)
 			if !errors.Is(err, testCase.want) {
 				t.Fatalf("err = %v, want %v", err, testCase.want)
 			}
@@ -97,36 +100,29 @@ func TestTransferRules(t *testing.T) {
 	if got := balance(t, ledger, alice.ID); got != WelcomeBonus {
 		t.Errorf("failed transfers changed the balance: %d", got)
 	}
-	if _, err := ledger.Transfer(ctx, "to-limit-"+alice.ID, alice.ID, bob.ID, WelcomeBonus+DefaultOverdraftLimit); err != nil {
+	if _, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, WelcomeBonus+DefaultOverdraftLimit); err != nil {
 		t.Fatalf("transfer to exactly the limit: %v", err)
 	}
 	assertInvariants(t)
-}
-
-func TestMalformedAccountIDIsNotFound(t *testing.T) {
-	ledger := New(database)
-	if _, err := ledger.Account(context.Background(), "not-a-uuid"); !errors.Is(err, ErrAccountNotFound) {
-		t.Errorf("Account: err = %v", err)
-	}
-	if _, err := ledger.Activity(context.Background(), "not-a-uuid", 0, 10); !errors.Is(err, ErrAccountNotFound) {
-		t.Errorf("Activity: err = %v", err)
-	}
 }
 
 func TestLoweredLimitStillAcceptsIncoming(t *testing.T) {
 	ctx := context.Background()
 	ledger := New(database)
 	alice, bob := newUser(t, ledger), newUser(t, ledger)
-	if _, err := ledger.Transfer(ctx, "dip-"+alice.ID, alice.ID, bob.ID, WelcomeBonus+400_00); err != nil {
+	if _, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, WelcomeBonus+400_00); err != nil {
 		t.Fatal(err)
 	}
 	setOverdraftLimit(t, alice.ID, 100_00)
 	t.Cleanup(func() { setOverdraftLimit(t, alice.ID, DefaultOverdraftLimit) })
 
-	if _, err := ledger.Transfer(ctx, "out-"+alice.ID, alice.ID, bob.ID, 1); !errors.Is(err, ErrInsufficientFunds) {
+	if _, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, 1); !errors.Is(err, ErrInsufficientFunds) {
 		t.Fatalf("outgoing should be blocked, got %v", err)
 	}
-	if _, err := ledger.Transfer(ctx, "in-"+alice.ID, bob.ID, alice.ID, 50_00); err != nil {
+	if _, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, math.MaxInt64); !errors.Is(err, ErrInsufficientFunds) {
+		t.Fatalf("a huge amount from a negative balance should be blocked, got %v", err)
+	}
+	if _, err := ledger.Transfer(ctx, uuid.New(), bob.ID, alice.ID, 50_00); err != nil {
 		t.Fatalf("incoming should be accepted: %v", err)
 	}
 	if got := balance(t, ledger, alice.ID); got != -350_00 {
@@ -138,17 +134,17 @@ func TestIdempotency(t *testing.T) {
 	ctx := context.Background()
 	ledger := New(database)
 	alice, bob := newUser(t, ledger), newUser(t, ledger)
-	key := "idempotency-" + alice.ID
+	transferID := uuid.New()
 
-	first, err := ledger.Transfer(ctx, key, alice.ID, bob.ID, 10_00)
+	first, err := ledger.Transfer(ctx, transferID, alice.ID, bob.ID, 10_00)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := ledger.Transfer(ctx, key, alice.ID, bob.ID, 10_00)
+	again, err := ledger.Transfer(ctx, transferID, alice.ID, bob.ID, 10_00)
 	if err != nil || again.ID != first.ID {
 		t.Fatalf("replay: %+v, %v (want entry %s)", again, err, first.ID)
 	}
-	if _, err := ledger.Transfer(ctx, key, alice.ID, bob.ID, 99_00); !errors.Is(err, ErrIdempotencyConflict) {
+	if _, err := ledger.Transfer(ctx, transferID, alice.ID, bob.ID, 99_00); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("different payload: got %v", err)
 	}
 	if got := balance(t, ledger, alice.ID); got != WelcomeBonus-10_00 {
@@ -169,16 +165,16 @@ func TestEntriesAreImmutable(t *testing.T) {
 	}
 }
 
-func queryID(t *testing.T, query string) string {
+func queryID(t *testing.T, query string) uuid.UUID {
 	t.Helper()
-	var id string
+	var id uuid.UUID
 	if err := database.QueryRow(context.Background(), query).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	return id
 }
 
-func setOverdraftLimit(t *testing.T, accountID string, limit int64) {
+func setOverdraftLimit(t *testing.T, accountID uuid.UUID, limit int64) {
 	t.Helper()
 	if _, err := database.Exec(context.Background(), "UPDATE accounts SET overdraft_limit = $1 WHERE id = $2", limit, accountID); err != nil {
 		t.Error(err)

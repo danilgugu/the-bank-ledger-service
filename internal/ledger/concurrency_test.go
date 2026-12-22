@@ -3,24 +3,24 @@ package ledger
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"uuid"
 )
 
 func TestIdempotencyUnderConcurrency(t *testing.T) {
 	ctx := context.Background()
 	ledger := New(database)
 	alice, bob := newUser(t, ledger), newUser(t, ledger)
-	key := "idempotency-parallel-" + alice.ID
+	transferID := uuid.New()
 
 	var waitGroup sync.WaitGroup
-	entryIDs := make([]string, 50)
+	entryIDs := make([]uuid.UUID, 50)
 	failures := make([]error, 50)
 	for index := range 50 {
 		waitGroup.Go(func() {
-			entry, err := ledger.Transfer(ctx, key, alice.ID, bob.ID, 7_00)
+			entry, err := ledger.Transfer(ctx, transferID, alice.ID, bob.ID, 7_00)
 			entryIDs[index], failures[index] = entry.ID, err
 		})
 	}
@@ -36,6 +36,27 @@ func TestIdempotencyUnderConcurrency(t *testing.T) {
 	assertInvariants(t)
 }
 
+func TestOnboardIsExactlyOnceUnderConcurrency(t *testing.T) {
+	ledger := New(database)
+	userID := uuid.New()
+
+	var waitGroup sync.WaitGroup
+	accounts := make([]Account, 50)
+	failures := make([]error, 50)
+	for index := range 50 {
+		waitGroup.Go(func() {
+			accounts[index], failures[index] = ledger.Onboard(context.Background(), userID)
+		})
+	}
+	waitGroup.Wait()
+	for index := range 50 {
+		if failures[index] != nil || accounts[index].ID != accounts[0].ID || accounts[index].Balance != WelcomeBonus {
+			t.Fatalf("call %d: account %+v err %v", index, accounts[index], failures[index])
+		}
+	}
+	assertInvariants(t)
+}
+
 func TestConcurrentDebitsRespectLimit(t *testing.T) {
 	ctx := context.Background()
 	ledger := New(database)
@@ -44,9 +65,9 @@ func TestConcurrentDebitsRespectLimit(t *testing.T) {
 	var accepted, refused atomic.Int64
 	var waitGroup sync.WaitGroup
 	failures := make(chan error, 200)
-	for index := range 200 {
+	for range 200 {
 		waitGroup.Go(func() {
-			_, err := ledger.Transfer(ctx, fmt.Sprintf("debit-%s-%d", alice.ID, index), alice.ID, bob.ID, 10_00)
+			_, err := ledger.Transfer(ctx, uuid.New(), alice.ID, bob.ID, 10_00)
 			switch {
 			case err == nil:
 				accepted.Add(1)
@@ -84,7 +105,7 @@ func TestCrossfireNoDeadlocks(t *testing.T) {
 			to = users[(index+2)%4]
 		}
 		waitGroup.Go(func() {
-			_, err := ledger.Transfer(ctx, fmt.Sprintf("crossfire-%s-%d", users[0].ID, index), from.ID, to.ID, 1_00)
+			_, err := ledger.Transfer(ctx, uuid.New(), from.ID, to.ID, 1_00)
 			if err != nil && !errors.Is(err, ErrInsufficientFunds) {
 				failures <- err
 			}

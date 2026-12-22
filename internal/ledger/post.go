@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -39,15 +40,15 @@ func post(ctx context.Context, tx pgx.Tx, key string, kind Kind, postings []Post
 	return entry, write(ctx, tx, entry.ID, postings, accounts)
 }
 
-func distinctAccountIDs(postings []Posting) ([]string, error) {
-	accountIDs := make([]string, len(postings))
+func distinctAccountIDs(postings []Posting) ([]uuid.UUID, error) {
+	accountIDs := make([]uuid.UUID, len(postings))
 	for index, posting := range postings {
 		if posting.Amount == 0 {
 			return nil, ErrInvalidAmount
 		}
 		accountIDs[index] = posting.AccountID
 	}
-	slices.Sort(accountIDs)
+	slices.SortFunc(accountIDs, uuid.UUID.Compare)
 	if len(accountIDs) < 2 || len(slices.Compact(slices.Clone(accountIDs))) != len(accountIDs) {
 		return nil, errTooFewDistinctAccounts
 	}
@@ -82,14 +83,14 @@ func replay(ctx context.Context, tx pgx.Tx, key string, hash []byte) (Entry, err
 	return entry, err
 }
 
-func lock(ctx context.Context, tx pgx.Tx, accountIDs []string) (map[string]lockedAccount, error) {
+func lock(ctx context.Context, tx pgx.Tx, accountIDs []uuid.UUID) (map[uuid.UUID]lockedAccount, error) {
 	rows, err := tx.Query(ctx, lockAccountsQuery, accountIDs)
 	if err != nil {
 		return nil, err
 	}
-	accounts := map[string]lockedAccount{}
+	accounts := map[uuid.UUID]lockedAccount{}
 	for rows.Next() {
-		var id string
+		var id uuid.UUID
 		var account lockedAccount
 		if err := rows.Scan(&id, &account.kind, &account.currency, &account.balance, &account.overdraftLimit); err != nil {
 			return nil, err
@@ -105,7 +106,7 @@ func lock(ctx context.Context, tx pgx.Tx, accountIDs []string) (map[string]locke
 	return accounts, nil
 }
 
-func checkRules(kind Kind, postings []Posting, accounts map[string]lockedAccount) error {
+func checkRules(kind Kind, postings []Posting, accounts map[uuid.UUID]lockedAccount) error {
 	sums := map[string]int64{}
 	for _, posting := range postings {
 		account := accounts[posting.AccountID]
@@ -129,13 +130,13 @@ func checkPosting(kind Kind, posting Posting, account lockedAccount) error {
 		return ErrNotUserAccount
 	case account.kind == "mint" && isDebit && kind != KindIssuance:
 		return ErrMintDebit
-	case isDebit && account.overdraftLimit != nil && account.balance+posting.Amount < -*account.overdraftLimit:
+	case isDebit && account.overdraftLimit != nil && posting.Amount < -*account.overdraftLimit-account.balance:
 		return ErrInsufficientFunds
 	}
 	return nil
 }
 
-func write(ctx context.Context, tx pgx.Tx, entryID string, postings []Posting, accounts map[string]lockedAccount) error {
+func write(ctx context.Context, tx pgx.Tx, entryID uuid.UUID, postings []Posting, accounts map[uuid.UUID]lockedAccount) error {
 	for _, posting := range postings {
 		currency := accounts[posting.AccountID].currency
 		if _, err := tx.Exec(ctx, insertPostingQuery, entryID, posting.AccountID, currency, posting.Amount); err != nil {
